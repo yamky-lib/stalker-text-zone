@@ -256,18 +256,34 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeInit(
     }
 
     // top_k -> repeat_penalty -> top_p -> temp -> dist
-    e->sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
-    llama_sampler_chain_add(e->sampler, llama_sampler_init_top_k(40));
-    llama_sampler_chain_add(e->sampler, llama_sampler_init_penalties(64, e->repeat_penalty, 0.0f, 0.0f));
-    llama_sampler_chain_add(e->sampler, llama_sampler_init_top_p(e->top_p, 1));
-    llama_sampler_chain_add(e->sampler, llama_sampler_init_temp(e->temperature));
-    llama_sampler_chain_add(e->sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    e->sampler = buildSamplerChain(e);
 
     e->batch = llama_batch_ext_init(e->ctx);
 
     LOGI("nativeInit ok: ctx=%u threads=%d temp=%.2f top_p=%.2f rep_pen=%.2f",
          (unsigned) cparams.n_ctx, e->n_threads, e->temperature, e->top_p, e->repeat_penalty);
     return (jlong) (intptr_t) e;
+}
+
+/**
+ * Цепочка сэмплеров. ВАЖНО (llama.h b13435): llama_sampler_init_penalties принимает
+ * ПЯТЬ аргументов — первым n_vocab (размер словаря модели), потом penalty_last_n,
+ * penalty_repeat, penalty_freq, penalty_present. Частая ошибка — забыть n_vocab.
+ */
+llama_sampler *buildSamplerChain(Engine *e) {
+    const int32_t n_vocab = (int32_t) llama_vocab_n_vocab(llama_model_get_vocab(e->model));
+    llama_sampler *chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(chain, llama_sampler_init_top_k(40));
+    llama_sampler_chain_add(chain, llama_sampler_init_penalties(
+            n_vocab,
+            /* penalty_last_n = */ 64,
+            /* penalty_repeat = */ e->repeat_penalty,
+            /* penalty_freq = */ 0.0f,
+            /* penalty_present = */ 0.0f));
+    llama_sampler_chain_add(chain, llama_sampler_init_top_p(e->top_p, 1));
+    llama_sampler_chain_add(chain, llama_sampler_init_temp(e->temperature));
+    llama_sampler_chain_add(chain, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    return chain;
 }
 
 /**
@@ -284,12 +300,7 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeSetRepeatPenalty(
     if (e->sampler) {
         llama_sampler_free(e->sampler);
     }
-    e->sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
-    llama_sampler_chain_add(e->sampler, llama_sampler_init_top_k(40));
-    llama_sampler_chain_add(e->sampler, llama_sampler_init_penalties(64, e->repeat_penalty, 0.0f, 0.0f));
-    llama_sampler_chain_add(e->sampler, llama_sampler_init_top_p(e->top_p, 1));
-    llama_sampler_chain_add(e->sampler, llama_sampler_init_temp(e->temperature));
-    llama_sampler_chain_add(e->sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    e->sampler = buildSamplerChain(e);
     LOGI("nativeSetRepeatPenalty: %.2f", e->repeat_penalty);
 }
 
@@ -485,9 +496,4 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeCancel(JNIEnv *, jobject, jlon
 extern "C" JNIEXPORT void JNICALL
 Java_com_example_myapp_data_llm_GemmaEngine_nativeFree(JNIEnv *, jobject, jlong handle) {
     Engine *e = engine_of(handle);
-    if (e == nullptr) return;
-    if (e->batch) {
-        llama_batch_ext_free(e->batch);
-        e->batch = nullptr;
-    }
-    if (e->sam
+   
