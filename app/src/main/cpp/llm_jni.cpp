@@ -30,7 +30,7 @@
 #include "llama.h"
 
 #define TAG "gemma_jni"
-#define JNI_BUILD_VERSION 4   // 4 = кэш промпта (переиспользование KV-кэша, быстрый первый токен)
+#define JNI_BUILD_VERSION 6   // 6 = repeat_penalty (Qwen 2.5 против зацикливания)
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
@@ -48,6 +48,7 @@ struct Engine {
     int n_threads = 4;
     float temperature = 0.75f;
     float top_p = 0.9f;
+    float repeat_penalty = 1.0f;  // v6: штраф за повторы, ставится из Java до генерации
     // v4: токены промпта, чей KV-кэш УЖЕ лежит в контексте (позиции [0, size)).
     // Позволяет следующему ходу пересчитывать только изменившийся хвост.
     std::vector<llama_token> cached_prompt;
@@ -254,18 +255,42 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeInit(
         return 0;
     }
 
-    // top_k -> top_p -> temp -> dist
+    // top_k -> repeat_penalty -> top_p -> temp -> dist
     e->sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(e->sampler, llama_sampler_init_top_k(40));
+    llama_sampler_chain_add(e->sampler, llama_sampler_init_penalties(64, e->repeat_penalty, 0.0f, 0.0f));
     llama_sampler_chain_add(e->sampler, llama_sampler_init_top_p(e->top_p, 1));
     llama_sampler_chain_add(e->sampler, llama_sampler_init_temp(e->temperature));
     llama_sampler_chain_add(e->sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
     e->batch = llama_batch_ext_init(e->ctx);
 
-    LOGI("nativeInit ok: ctx=%u threads=%d temp=%.2f top_p=%.2f",
-         (unsigned) cparams.n_ctx, e->n_threads, e->temperature, e->top_p);
+    LOGI("nativeInit ok: ctx=%u threads=%d temp=%.2f top_p=%.2f rep_pen=%.2f",
+         (unsigned) cparams.n_ctx, e->n_threads, e->temperature, e->top_p, e->repeat_penalty);
     return (jlong) (intptr_t) e;
+}
+
+/**
+ * v6: повторный штраф за повторы ставится ДО генерации (после nativeInit).
+ * Перестраиваем цепочку сэмплеров: штрафы должны идти до top_p/temp/dist.
+ * Старая .so этого символа не имеет — Kotlin-сторона гасит UnsatisfiedLinkError.
+ */
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_myapp_data_llm_GemmaEngine_nativeSetRepeatPenalty(
+        JNIEnv *, jobject, jlong handle, jfloat penalty) {
+    Engine *e = engine_of(handle);
+    if (e == nullptr || e->model == nullptr || e->ctx == nullptr) return;
+    e->repeat_penalty = (penalty >= 1.0f && penalty <= 2.0f) ? (float) penalty : 1.1f;
+    if (e->sampler) {
+        llama_sampler_free(e->sampler);
+    }
+    e->sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(e->sampler, llama_sampler_init_top_k(40));
+    llama_sampler_chain_add(e->sampler, llama_sampler_init_penalties(64, e->repeat_penalty, 0.0f, 0.0f));
+    llama_sampler_chain_add(e->sampler, llama_sampler_init_top_p(e->top_p, 1));
+    llama_sampler_chain_add(e->sampler, llama_sampler_init_temp(e->temperature));
+    llama_sampler_chain_add(e->sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    LOGI("nativeSetRepeatPenalty: %.2f", e->repeat_penalty);
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -343,6 +368,7 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
 
     // Догружаем в контекст только новую часть промпта, чанками.
     // logits — на последнем токене промпта.
+    int processed = n_past_start;
     for (int from = n_past_start; from < n_prompt; from += kPrefillChunk) {
         if (e->cancel) break;
         const int count = std::min(kPrefillChunk, n_prompt - from);
@@ -354,10 +380,20 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
                        "Ошибка обработки промпта (код " + std::to_string(rc) + ")");
             return rc;
         }
+        processed = from + count;
     }
     if (e->cancel) {
-        // Кэш промпта остаётся достоверным (догрузили префикс), ответ не начинали.
-        e->cached_prompt = prompt_tokens;
+        if (processed >= n_prompt) {
+            // Префилл успел завершиться — кэш достоверен.
+            e->cached_prompt = prompt_tokens;
+        } else {
+            // v5-фикс: Stop посреди префилла. В контексте лежит лишь часть
+            // позиций — запоминать полный промпт НЕЛЬЗЯ (следующий ход пропустил
+            // бы необработанные токены). Чистим и кэш, и контекст целиком.
+            e->cached_prompt.clear();
+            llama_memory_t mem = llama_get_memory(e->ctx);
+            llama_memory_seq_rm(mem, 0, -1, -1);
+        }
         emit_done(env, engine, handle);
         return 0;
     }
@@ -454,17 +490,4 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeFree(JNIEnv *, jobject, jlong 
         llama_batch_ext_free(e->batch);
         e->batch = nullptr;
     }
-    if (e->sampler) {
-        llama_sampler_free(e->sampler);
-        e->sampler = nullptr;
-    }
-    if (e->ctx) {
-        llama_free(e->ctx);
-        e->ctx = nullptr;
-    }
-    if (e->model) {
-        llama_model_free(e->model);
-        e->model = nullptr;
-    }
-    delete e;
-}
+    if (e->sam
