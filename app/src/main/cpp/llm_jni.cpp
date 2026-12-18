@@ -188,21 +188,24 @@ size_t utf8_incomplete_tail(const std::string &s) {
 #ifdef JNI_API_MASTER
 // Свежий master: deprecated llama_batch_init/free ломаются на Android memory-
 // tagging (SIGABRT в llama_batch_free). Собираем llama_batch ВРУЧНУЮ в своих
-// буферах — структура plain C, free не нужен. seq_id[] — массив УКАЗАТЕЛЕЙ.
+// буферах — структура plain C, free не нужен.
+// Поля llama_batch (master): n_seq_id — int32_t* (СЧЁТЧИК seq на токен),
+// seq_id — llama_seq_id** (массив указателей на значения).
 static llama_seq_id g_seq0 = 0;
 
 struct BatchBuf {
     std::vector<llama_token> tok;
     std::vector<llama_pos> pos;
+    std::vector<int32_t> n_seq;
     std::vector<llama_seq_id *> seq;
     std::vector<int8_t> logits;
-    llama_batch batch{};
 };
 
 static llama_batch fill_batch(BatchBuf &b, const std::vector<llama_token> &tokens,
                               int from, int count, bool logits_last) {
     b.tok.resize(count);
     b.pos.resize(count);
+    b.n_seq.assign(count, 1);
     b.seq.resize(count, &g_seq0);
     b.logits.resize(count);
     for (int j = 0; j < count; ++j) {
@@ -214,8 +217,8 @@ static llama_batch fill_batch(BatchBuf &b, const std::vector<llama_token> &token
     out.n_tokens = count;
     out.token = b.tok.data();
     out.pos = b.pos.data();
-    out.n_seq_id = b.seq.size() ? const_cast<llama_seq_id **>(b.seq.data()) : nullptr;
-    out.seq_id = const_cast<llama_seq_id **>(b.seq.data());
+    out.n_seq_id = b.n_seq.data();
+    out.seq_id = b.seq.data();
     out.logits = b.logits.data();
     return out;
 }
@@ -223,12 +226,14 @@ static llama_batch fill_batch(BatchBuf &b, const std::vector<llama_token> &token
 static llama_batch fill_one(BatchBuf &b, llama_token tok, llama_pos pos) {
     b.tok.assign(1, tok);
     b.pos.assign(1, pos);
+    b.n_seq.assign(1, 1);
     b.seq.assign(1, &g_seq0);
     b.logits.assign(1, 1);
     llama_batch out{};
     out.n_tokens = 1;
     out.token = b.tok.data();
     out.pos = b.pos.data();
+    out.n_seq_id = b.n_seq.data();
     out.seq_id = b.seq.data();
     out.logits = b.logits.data();
     return out;
