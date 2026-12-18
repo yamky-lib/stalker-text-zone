@@ -11,6 +11,8 @@
  *   private external fun nativeGenerate(handle: Long, prompt: String, maxTokens: Int, stop: String): Int
  *   private external fun nativeCancel(handle: Long)
  *   private external fun nativeFree(handle: Long)
+ *   private external fun nativeSetRepeatPenalty(handle: Long, penalty: Float)          // v6
+ *   private external fun nativeSetTemperatureTopP(handle: Long, temp: Float, topP: Float) // v7
  *   private fun onToken(handle: Long, piece: String)   // колбэк из C++
  *   private fun onDone(handle: Long)                    // конец генерации
  *   private fun onError(handle: Long, message: String)  // ошибка
@@ -30,7 +32,7 @@
 #include "llama.h"
 
 #define TAG "gemma_jni"
-#define JNI_BUILD_VERSION 6   // 6 = repeat_penalty (Qwen 2.5 против зацикливания)
+#define JNI_BUILD_VERSION 7   // 7 = nativeSetTemperatureTopP (temp/top_p на лету; 6 = repeat_penalty)
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
@@ -303,6 +305,27 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeSetRepeatPenalty(
     }
     e->sampler = buildSamplerChain(e);
     LOGI("nativeSetRepeatPenalty: %.2f", e->repeat_penalty);
+}
+
+/**
+ * v7: температура и top_p ставятся ДО генерации (после nativeInit) — так
+ * пересказ хроники работает на temp 0.4, а игровой ход на 0.7, без
+ * перезагрузки модели. Перестраиваем цепочку сэмплеров: top_p/temp держат
+ * копию значения на момент построения. Старая .so этого символа не имеет —
+ * Kotlin-сторона гасит UnsatisfiedLinkError через runCatching.
+ */
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_myapp_data_llm_GemmaEngine_nativeSetTemperatureTopP(
+        JNIEnv *, jobject, jlong handle, jfloat temperature, jfloat top_p) {
+    Engine *e = engine_of(handle);
+    if (e == nullptr || e->model == nullptr || e->ctx == nullptr) return;
+    if (temperature > 0.0f) e->temperature = (float) temperature;
+    if (top_p > 0.0f && top_p <= 1.0f) e->top_p = (float) top_p;
+    if (e->sampler) {
+        llama_sampler_free(e->sampler);
+    }
+    e->sampler = buildSamplerChain(e);
+    LOGI("nativeSetTemperatureTopP: temp=%.2f top_p=%.2f", e->temperature, e->top_p);
 }
 
 extern "C" JNIEXPORT jint JNICALL
