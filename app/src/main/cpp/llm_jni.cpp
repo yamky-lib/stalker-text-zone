@@ -47,7 +47,8 @@ struct Engine {
     llama_sampler *sampler = nullptr;
     llama_batch_ext *batch = nullptr;
     std::atomic<bool> cancel{false};
-    int n_threads = 4;
+    int n_threads = 4;          // decode: только быстрые ядра (LITTLE тормозят синхронизацию)
+    int n_threads_batch = 6;    // prefill: весь бюджет производительных ядер
     float temperature = 0.75f;
     float top_p = 0.9f;
     float repeat_penalty = 1.0f;  // v6: штраф за повторы, ставится из Java до генерации
@@ -251,12 +252,21 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeInit(
     llama_backend_init();
 
     Engine *e = new Engine();
-    e->n_threads = n_threads > 0 ? (int) n_threads : 4;
+    // ПОТОКИ: переданное из Kotlin значение — это бюджет производительных ядер
+    // для ПРЕФИЛЛА (n_threads_batch). Декод (генерация) на ARM нельзя гонять по
+    // всем ядрам: LITTLE-ядра отстают и тормозят синхронизацию больших на каждом
+    // ggml_graph_compute — поэтому decode жёстко ограничен 4 потоками.
+    e->n_threads = n_threads > 0 ? std::min((int) n_threads, 4) : 4;          // decode
+    e->n_threads_batch = n_threads > 0 ? (int) n_threads : 6;                 // prefill
     e->temperature = temperature > 0.0f ? (float) temperature : 0.75f;
     e->top_p = (top_p > 0.0f && top_p <= 1.0f) ? (float) top_p : 0.9f;
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0; // только CPU
+    // mmap: веса читаются со страниц файла по мере доступа — быстрее старт и
+    // меньше пиковая RAM; mlock не нужен (на Android запрещён нашему UID).
+    mparams.use_mmap = true;
+    mparams.use_mlock = false;
     e->model = llama_model_load_from_file(model_path.c_str(), mparams);
     if (e->model == nullptr) {
         LOGE("nativeInit: не удалось загрузить модель: %s", model_path.c_str());
@@ -267,9 +277,22 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeInit(
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = (uint32_t) std::max(512, (int) context_size);
+    // Батчинг: 512 токенов за один llama_process — системный промпт и история
+    // прочитываются за несколько вызовов (n_ubatch = n_batch: без разбиения).
     cparams.n_batch = (uint32_t) kPrefillChunk;
+    cparams.n_ubatch = (uint32_t) kPrefillChunk;
+    // Раздельные потоки: префилл на всём бюджете ядер, декод на быстрых.
     cparams.n_threads = (int32_t) e->n_threads;
-    cparams.n_threads_batch = (int32_t) e->n_threads;
+    cparams.n_threads_batch = (int32_t) e->n_threads_batch;
+    // Flash Attention: меньше памяти на внимание и быстрее длинный контекст.
+    // Если бэкенд не поддерживает — llama.cpp сам откатится на классическое
+    // внимание с предупреждением в лог (не падение).
+    cparams.flash_attn = true;
+    // Квантование KV-кэша Q8_0: вдвое меньше трафика RAM против F16 — на
+    // телефоне узкое место именно пропускная способность памяти; качество
+    // 3B-модели на Q8_0 KV деградирует незначительно.
+    cparams.type_k = GGML_TYPE_Q8_0;
+    cparams.type_v = GGML_TYPE_Q8_0;
     e->ctx = llama_init_from_model(e->model, cparams);
     if (e->ctx == nullptr) {
         LOGE("nativeInit: не удалось создать контекст");
@@ -284,8 +307,9 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeInit(
 
     e->batch = llama_batch_ext_init(e->ctx);
 
-    LOGI("nativeInit ok: ctx=%u threads=%d temp=%.2f top_p=%.2f rep_pen=%.2f",
-         (unsigned) cparams.n_ctx, e->n_threads, e->temperature, e->top_p, e->repeat_penalty);
+    LOGI("nativeInit ok: ctx=%u threads(dec)=%d threads(prefill)=%d batch=%u fa=on kv=Q8_0 temp=%.2f top_p=%.2f rep_pen=%.2f",
+         (unsigned) cparams.n_ctx, e->n_threads, e->n_threads_batch,
+         (unsigned) cparams.n_batch, e->temperature, e->top_p, e->repeat_penalty);
     return (jlong) (intptr_t) e;
 }
 
