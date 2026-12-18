@@ -45,22 +45,29 @@ target_compile_options(gemma_jni PRIVATE
     -frtti
 )
 
-# Всё семейство статических библиотек ggml (ggml, ggml-base, ggml-cpu, ...):
-# llama зависит от них, без них .so не загрузится на устройстве.
+# Всё семейство статических библиотек ggml (ggml, ggml-base, ggml-cpu, ...)
+# ПЛЮС libkleidiai.a: при GGML_CPU_KLEIDIAI=ON KleidiAI собирается ОТДЕЛЬНОЙ
+# статической библиотекой, и без неё линковка падает на kai_*_sme2-символах.
 # ВАЖНО: сборка llama.cpp должна быть сделана с теми же флагами (см. workflow):
 # GGML_CPU_KLEIDIAI=ON ускоряет матмулию Q4_0/Q8_0 на ARM (ядра KleidiAI
 # подставляет сам ggml-cpu; обёртке знать о них не нужно).
 file(GLOB GGML_LIBS ${LLAMA_DIR}/libggml*.a)
+file(GLOB KLEIDIAI_LIBS ${LLAMA_DIR}/libkleidiai*.a)
 
 find_library(log-lib log)
 # На теге b13435 common называется llama-common (libllama-common.a) и обёртке
 # не нужен: llm_jni.cpp использует только API из llama.h. Линкуем llama + ggml.
 # c++_static: единый .so без libc++_shared.so (проект не использует внешний STL).
+# -fopenmp -static-openmp: ggml собран с GGML_OPENMP=ON, при линковке нужен
+# статический libomp из NDK, иначе ld падает на __kmpc_*/omp_get_*-символах.
 target_link_libraries(gemma_jni
     "-Wl,--start-group"
     ${LLAMA_DIR}/libllama.a
     ${GGML_LIBS}
+    ${KLEIDIAI_LIBS}
     "-Wl,--end-group"
+    -fopenmp
+    -static-openmp
     -static-libstdc++
     ${log-lib}
 )
