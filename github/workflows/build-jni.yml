@@ -1,0 +1,123 @@
+name: build-jni
+
+# Автосборка нативного моста libgemma_jni.so (llama.cpp + JNI) под arm64-v8a
+# с ускорением ARM KleidiAI (ядра матмулий Q4_0/Q8_0 внутри ggml-cpu).
+# Результат: артефакт libgemma-jni-arm64-v8a.zip с arm64-v8a/libgemma_jni.so.
+# Куда класть — см. app/src/main/cpp/BUILD_ANDROID.md (jniLibs или скачиваемый архив).
+
+on:
+  workflow_dispatch: {}
+  push:
+    paths: [".github/workflows/build-jni.yml", "app/src/main/cpp/**"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Ранняя проверка ДО долгой сборки llama.cpp.
+      - name: Проверка исходников обёртки в репозитории
+        run: |
+          missing=0
+          for f in app/src/main/cpp/CMakeLists.txt app/src/main/cpp/llm_jni.cpp; do
+            if [ ! -f "$f" ]; then
+              echo "::error::В репозитории нет файла $f"
+              missing=1
+            fi
+          done
+          exit $missing
+
+      # NDK r27c — свежая LTS-линия; toolchain clang 18+ корректно собирает
+      # KleidiAI-ядра ggml. ANDROID_PLATFORM=android-26 совпадает с minSdk проекта.
+      - name: Android NDK r27c
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: true
+
+      # llama.cpp: свежий master. Обёртка поддерживает ДВА API (см. CMakeLists.txt):
+      # b13435 (по умолчанию) и master (JNI_API_MASTER=1, llama_decode).
+      # Если сборка против master падает на изменениях C API — зафиксируй тег:
+      #   git clone --depth 1 --branch b5907 https://github.com/ggml-org/llama.cpp llama-src
+      - name: Исходники llama.cpp (master, --depth 1)
+        run: git clone --depth 1 https://github.com/ggml-org/llama.cpp.git llama-src
+
+      # Статические .a (llama + ggml) с максимальными оптимизациями:
+      #  - GGML_CPU_KLEIDIAI=ON  — ARM KleidiAI: ядра матмулий Q4_0/Q8_0 (главный буст);
+      #  - GGML_CPU_AARCH64=ON   — репаки и ILP-оптимизации AArch64;
+      #  - GGML_CPU_ARM_ARCH     — armv8.2-a+dotprod+fp16 (совместимо со всеми
+      #    современными смартфонами; +i8mm добавит ускорения на флагманах, но
+      #    отсечёт средний сегмент — включай прицельно);
+      #  - GGML_OPENMP=ON        — параллелизм graph-compute;
+      #  - GGML_BACKEND_DL=OFF   — бэкенды статически (иначе .so потребует dlopen-плагины).
+      - name: Сборка llama.cpp (статические .a, arm64-v8a, KleidiAI)
+        run: |
+          cmake -S llama-src -B llama-build \
+            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=ON \
+            -DGGML_CPU_KLEIDIAI=ON \
+            -DGGML_CPU_AARCH64=ON \
+            -DGGML_CPU_ARM_ARCH="armv8.2-a+dotprod+fp16" \
+            -DGGML_BACKEND_DL=OFF \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DCMAKE_C_FLAGS="-O3 -DNDEBUG" \
+            -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG"
+          cmake --build llama-build -j --target llama
+
+      - name: Сборка всех статических библиотек в один каталог
+        run: |
+          mkdir -p libs
+          find llama-build -name '*.a' -exec cp {} libs/ \;
+          ls -la libs
+
+      # Обёртка против master-API (JNI_API_MASTER=1): клонировали master выше.
+      # Для тега b13435 — убрать флаг -DJNI_API_MASTER=1 (и закрепить тег в клоне).
+      - name: Сборка JNI-обёртки gemma_jni
+        run: |
+          cmake -S app/src/main/cpp -B jni-build \
+            -DLLAMA_DIR=$PWD/libs \
+            -DLLAMA_SRC=$PWD/llama-src \
+            -DJNI_API_MASTER=1 \
+            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--strip-all"
+          cmake --build jni-build -j
+
+      # Требование Android 15+: выравнивание загрузочных сегментов на 16 КБ.
+      - name: Проверка выравнивания 16 КБ и размера
+        run: |
+          NDKBIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          $NDKBIN/llvm-readelf -l jni-build/libgemma_jni.so | grep LOAD || true
+          ls -la jni-build/libgemma_jni.so
+
+      - name: Упаковка артефакта
+        run: |
+          mkdir -p out/arm64-v8a
+          cp jni-build/libgemma_jni.so out/arm64-v8a/
+          # c++_static: libc++_shared.so НЕ нужен и НЕ поставляется.
+          (cd out && zip -r ../libgemma-jni-arm64-v8a.zip arm64-v8a)
+
+      - name: Проверка символов JNI (полный интерфейс GemmaEngine)
+        run: |
+          NDKBIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          $NDKBIN/llvm-nm -D jni-build/libgemma_jni.so | grep -E \
+            'native(Init|Generate|Cancel|Free|SetRepeatPenalty|SetTemperatureTopP)' || \
+            { echo "::error::Не все JNI-символы экспортированы"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libgemma-jni-arm64-v8a
+          path: libgemma-jni-arm64-v8a.zip
+          retention-days: 30
