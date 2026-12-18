@@ -1,9 +1,13 @@
 /**
- * Мост llama.cpp <-> Java для Gemma 3n (GGUF Q4_K_M) на arm64-v8a.
+ * Мост llama.cpp <-> Java для Qwen 2.5 (GGUF) на arm64-v8a.
  *
- * Написан под API тега b13435 (в нём нет llama_decode/llama_batch_get_one):
- *   - обработка: llama_batch_ext_* + llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
- *   - токен -> текст: llama_token_to_piece(vocab, id, buf, size, 0, true).
+ * ДВА варианта API (выбор флагом сборки JNI_API_MASTER, см. CMakeLists.txt):
+ *  - по умолчанию: тег b13435 — llama_batch_ext_* + llama_process(ctx, TYPE_DECODE, batch);
+ *  - JNI_API_MASTER=1: свежий master — llama_batch (стековый буфер) + llama_decode().
+ *
+ * УСКОРЕНИЕ: KleidiAI (GGML_CPU_KLEIDIAI=ON) включается на уровне сборки llama.cpp —
+ * ядра матмулий для Q4_0/Q8_0 подставляются самим ggml-cpu; обёртка их не трогает.
+ * Настройки контекста (FA, KV Q8_0, потоки decode/prefill) — в nativeInit ниже.
  *
  * Java-сторона (см. data/llm/GemmaEngine.kt):
  *   private external fun nativeInit(modelPath: String, contextSize: Int, nThreads: Int,
@@ -16,9 +20,6 @@
  *   private fun onToken(handle: Long, piece: String)   // колбэк из C++
  *   private fun onDone(handle: Long)                    // конец генерации
  *   private fun onError(handle: Long, message: String)  // ошибка
- *
- * Сборка: cmake -DLLAMA_SRC=<исходники llama.cpp> -DLLAMA_DIR=<каталог с .a> ...
- * Результат libgemma_jni.so кладём в app/src/main/jniLibs/arm64-v8a/.
  */
 #include <jni.h>
 #include <android/log.h>
@@ -32,7 +33,7 @@
 #include "llama.h"
 
 #define TAG "gemma_jni"
-#define JNI_BUILD_VERSION 7   // 7 = nativeSetTemperatureTopP (temp/top_p на лету; 6 = repeat_penalty)
+#define JNI_BUILD_VERSION 8   // 8 = dual-API (b13435/master), KleidiAI на уровне ggml-cpu
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
@@ -181,6 +182,39 @@ size_t utf8_incomplete_tail(const std::string &s) {
 }
 
 /** Чанк токенов [from, from+count) на последовательные позиции, logits — на последнем. */
+#ifdef JNI_API_MASTER
+// Свежий master: llama_batch + llama_decode. seq_id[] — массив УКАЗАТЕЛЕЙ на
+// значения; держим один файловый статик со значением 0 для всех токенов.
+static llama_seq_id g_seq0 = 0;
+
+static llama_batch make_chunk(const std::vector<llama_token> &tokens, int from, int count,
+                              std::vector<llama_pos> &positions) {
+    positions.resize(count);
+    llama_batch batch = llama_batch_init(count, 0, 1);
+    batch.n_tokens = count;
+    for (int j = 0; j < count; ++j) {
+        positions[j] = (llama_pos) (from + j);
+        batch.token[j] = tokens[from + j];
+        batch.pos[j] = positions[j];
+        batch.n_seq_id[j] = 1;
+        batch.seq_id[j] = &g_seq0;
+        batch.logits[j] = (j == count - 1) ? 1 : 0;
+    }
+    return batch;
+}
+
+static llama_batch make_one(llama_token tok, llama_pos pos) {
+    llama_batch batch = llama_batch_init(1, 0, 1);
+    batch.n_tokens = 1;
+    batch.token[0] = tok;
+    batch.pos[0] = pos;
+    batch.n_seq_id[0] = 1;
+    batch.seq_id[0] = &g_seq0;
+    batch.logits[0] = 1;
+    return batch;
+}
+#else
+/** Чанк токенов [from, from+count) на последовательные позиции, logits — на последнем. */
 void batch_add_chunk(llama_batch_ext *batch, const std::vector<llama_token> &tokens,
                      int from, int count) {
     llama_batch_ext_clear(batch);
@@ -200,6 +234,7 @@ void batch_add_one(llama_batch_ext *batch, llama_token tok, llama_pos pos) {
     llama_batch_ext_set_pos(batch, idx, &pos);
     llama_batch_ext_set_output_logits(batch, idx, true);
 }
+#endif
 
 } // namespace
 
@@ -305,7 +340,9 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeInit(
     // top_k -> repeat_penalty -> top_p -> temp -> dist
     e->sampler = buildSamplerChain(e);
 
+#ifndef JNI_API_MASTER
     e->batch = llama_batch_ext_init(e->ctx);
+#endif
 
     LOGI("nativeInit ok: ctx=%u threads(dec)=%d threads(prefill)=%d batch=%u fa=on kv=Q8_0 temp=%.2f top_p=%.2f rep_pen=%.2f",
          (unsigned) cparams.n_ctx, e->n_threads, e->n_threads_batch,
@@ -431,6 +468,20 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
     for (int from = n_past_start; from < n_prompt; from += kPrefillChunk) {
         if (e->cancel) break;
         const int count = std::min(kPrefillChunk, n_prompt - from);
+#ifdef JNI_API_MASTER
+        {
+            std::vector<llama_pos> positions;
+            llama_batch batch = make_chunk(prompt_tokens, from, count, positions);
+            const int rc = llama_decode(e->ctx, batch);
+            llama_batch_free(batch);
+            if (rc != 0) {
+                e->cached_prompt.clear();
+                emit_error(env, engine, handle,
+                           "Ошибка обработки промпта (код " + std::to_string(rc) + ")");
+                return rc;
+            }
+        }
+#else
         batch_add_chunk(e->batch, prompt_tokens, from, count);
         const int rc = llama_process(e->ctx, LLAMA_PROCESS_TYPE_DECODE, e->batch);
         if (rc != 0) {
@@ -439,6 +490,7 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
                        "Ошибка обработки промпта (код " + std::to_string(rc) + ")");
             return rc;
         }
+#endif
         processed = from + count;
     }
     if (e->cancel) {
@@ -520,6 +572,18 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
         }
 
         flush(false);
+#ifdef JNI_API_MASTER
+        {
+            llama_batch batch = make_one(id, (llama_pos) n_used);
+            const int rc = llama_decode(e->ctx, batch);
+            llama_batch_free(batch);
+            if (rc != 0) {
+                emit_error(env, engine, handle,
+                           "Ошибка генерации (код " + std::to_string(rc) + ")");
+                return rc;
+            }
+        }
+#else
         batch_add_one(e->batch, id, (llama_pos) n_used);
         const int rc = llama_process(e->ctx, LLAMA_PROCESS_TYPE_DECODE, e->batch);
         if (rc != 0) {
@@ -527,6 +591,7 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
                        "Ошибка генерации (код " + std::to_string(rc) + ")");
             return rc;
         }
+#endif
     }
 
     flush(true);
@@ -546,7 +611,9 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeFree(JNIEnv *, jobject, jlong 
     Engine *e = engine_of(handle);
     if (e == nullptr) return;
     if (e->batch) {
+#ifndef JNI_API_MASTER
         llama_batch_ext_free(e->batch);
+#endif
         e->batch = nullptr;
     }
     if (e->sampler) {
