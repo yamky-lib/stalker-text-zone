@@ -30,7 +30,7 @@
 #include "llama.h"
 
 #define TAG "gemma_jni"
-#define JNI_BUILD_VERSION 2   // 2 = есть engine_class_ref (фикс «вечно печатает»)
+#define JNI_BUILD_VERSION 3   // 3 = UTF-16-конвертация токенов (фикс «битого текста»)
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
@@ -86,9 +86,55 @@ std::string to_string(JNIEnv *env, jstring s) {
     return out;
 }
 
+/**
+ * Строгая конвертация UTF-8 -> UTF-16.
+ *
+ * env->NewStringUTF требует Modified UTF-8 и НЕ умеет 4-байтовые
+ * последовательности (символы выше U+FFFF): ART декодирует их в мусор,
+ * и сбой каскадом ломает соседние символы (симптом: «битая каша» в стриме).
+ * Поэтому текст токенов переводим в UTF-16 сами и создаём строку
+ * через env->NewString. Некорректные байты -> U+FFFD.
+ */
+std::basic_string<jchar> utf8_to_utf16(const std::string &s) {
+    std::basic_string<jchar> out;
+    out.reserve(s.size());
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        const unsigned char c = (unsigned char) s[i];
+        uint32_t cp;
+        int len;
+        if (c < 0x80) { cp = c; len = 1; }
+        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1Fu; len = 2; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0Fu; len = 3; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07u; len = 4; }
+        else { cp = 0xFFFDu; len = 1; }
+        if (i + (size_t) len > n) { cp = 0xFFFDu; len = 1; }
+        else {
+            for (int k = 1; k < len; ++k) {
+                const unsigned char cc = (unsigned char) s[i + (size_t) k];
+                if ((cc & 0xC0) != 0x80) { cp = 0xFFFDu; len = k > 1 ? k : 1; break; }
+                cp = (cp << 6) | (uint32_t) (cc & 0x3Fu);
+            }
+        }
+        i += (size_t) len;
+        if (cp > 0x10FFFFu) cp = 0xFFFDu;  // за пределами Unicode -> заменяющий символ
+        if (cp >= 0x10000u) {
+            cp -= 0x10000u;
+            out.push_back((jchar) (0xD800u | (cp >> 10)));
+            out.push_back((jchar) (0xDC00u | (cp & 0x3FFu)));
+        } else {
+            out.push_back((jchar) cp);
+        }
+    }
+    return out;
+}
+
 void emit_token(JNIEnv *env, jobject engine, jlong handle, const std::string &piece) {
     if (piece.empty()) return;
-    jstring jpiece = env->NewStringUTF(piece.c_str());
+    const std::basic_string<jchar> utf16 = utf8_to_utf16(piece);
+    if (utf16.empty()) return;
+    jstring jpiece = env->NewString(utf16.data(), (jsize) utf16.size());
     if (jpiece == nullptr) return;
     call_void(env, engine, "onToken", "(JLjava/lang/String;)V", handle, jpiece);
     env->DeleteLocalRef(jpiece);
@@ -100,7 +146,8 @@ void emit_done(JNIEnv *env, jobject engine, jlong handle) {
 
 void emit_error(JNIEnv *env, jobject engine, jlong handle, const std::string &msg) {
     LOGE("%s", msg.c_str());
-    jstring jmsg = env->NewStringUTF(msg.c_str());
+    const std::basic_string<jchar> utf16 = utf8_to_utf16(msg);
+    jstring jmsg = env->NewString(utf16.data(), (jsize) utf16.size());
     if (jmsg != nullptr) {
         call_void(env, engine, "onError", "(JLjava/lang/String;)V", handle, jmsg);
         env->DeleteLocalRef(jmsg);
