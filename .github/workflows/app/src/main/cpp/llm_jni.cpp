@@ -1,0 +1,368 @@
+/**
+ * Мост llama.cpp <-> Java для Gemma 3n (GGUF Q4_K_M) на arm64-v8a.
+ *
+ * Написан под API тега b13435 (в нём нет llama_decode/llama_batch_get_one):
+ *   - обработка: llama_batch_ext_* + llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+ *   - токен -> текст: llama_token_to_piece(vocab, id, buf, size, 0, true).
+ *
+ * Java-сторона (см. data/llm/GemmaEngine.kt):
+ *   private external fun nativeInit(modelPath: String, contextSize: Int, nThreads: Int,
+ *                                   temperature: Float, topP: Float): Long
+ *   private external fun nativeGenerate(handle: Long, prompt: String, maxTokens: Int, stop: String): Int
+ *   private external fun nativeCancel(handle: Long)
+ *   private external fun nativeFree(handle: Long)
+ *   private fun onToken(handle: Long, piece: String)   // колбэк из C++
+ *   private fun onDone(handle: Long)                    // конец генерации
+ *   private fun onError(handle: Long, message: String)  // ошибка
+ *
+ * Сборка: cmake -DLLAMA_SRC=<исходники llama.cpp> -DLLAMA_DIR=<каталог с .a> ...
+ * Результат libgemma_jni.so кладём в app/src/main/jniLibs/arm64-v8a/.
+ */
+#include <jni.h>
+#include <android/log.h>
+#include <algorithm>
+#include <atomic>
+#include <cstdarg>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "llama.h"
+
+#define TAG "gemma_jni"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+namespace {
+
+constexpr int kPrefillChunk = 512;  // токенов за один llama_process при префилле
+constexpr int kPieceBuf = 512;      // буфер текста одного токена
+
+struct Engine {
+    llama_model *model = nullptr;
+    llama_context *ctx = nullptr;
+    llama_sampler *sampler = nullptr;
+    llama_batch_ext *batch = nullptr;
+    std::atomic<bool> cancel{false};
+    int n_threads = 4;
+    float temperature = 0.75f;
+    float top_p = 0.9f;
+};
+
+JavaVM *g_vm = nullptr;
+jclass g_engine_class = nullptr;
+
+jint JNI_OnLoad(JavaVM *vm, void *) {
+    g_vm = vm;
+    return JNI_VERSION_1_6;
+}
+
+void engine_class_ref(JNIEnv *env) {
+    if (g_engine_class == nullptr) {
+        jclass local = env->FindClass("com/example/myapp/data/llm/GemmaEngine");
+        if (local != nullptr) {
+            g_engine_class = (jclass) env->NewGlobalRef(local);
+            env->DeleteLocalRef(local);
+        }
+    }
+}
+
+void call_void(JNIEnv *env, jobject engine, const char *method, const char *sig, ...) {
+    if (g_engine_class == nullptr || env == nullptr) return;
+    jmethodID mid = env->GetMethodID(g_engine_class, method, sig);
+    if (mid == nullptr) return;
+    va_list args;
+    va_start(args, sig);
+    env->CallVoidMethodV(engine, mid, args);
+    va_end(args);
+}
+
+std::string to_string(JNIEnv *env, jstring s) {
+    if (s == nullptr) return {};
+    const char *chars = env->GetStringUTFChars(s, nullptr);
+    std::string out(chars ? chars : "");
+    if (chars) env->ReleaseStringUTFChars(s, chars);
+    return out;
+}
+
+void emit_token(JNIEnv *env, jobject engine, jlong handle, const std::string &piece) {
+    if (piece.empty()) return;
+    jstring jpiece = env->NewStringUTF(piece.c_str());
+    if (jpiece == nullptr) return;
+    call_void(env, engine, "onToken", "(JLjava/lang/String;)V", handle, jpiece);
+    env->DeleteLocalRef(jpiece);
+}
+
+void emit_done(JNIEnv *env, jobject engine, jlong handle) {
+    call_void(env, engine, "onDone", "(J)V", handle);
+}
+
+void emit_error(JNIEnv *env, jobject engine, jlong handle, const std::string &msg) {
+    LOGE("%s", msg.c_str());
+    jstring jmsg = env->NewStringUTF(msg.c_str());
+    if (jmsg != nullptr) {
+        call_void(env, engine, "onError", "(JLjava/lang/String;)V", handle, jmsg);
+        env->DeleteLocalRef(jmsg);
+    }
+}
+
+Engine *engine_of(jlong handle) {
+    return reinterpret_cast<Engine *>(static_cast<intptr_t>(handle));
+}
+
+/** Сколько байтов в хвосте строки образуют НЕзавершённую UTF-8 последовательность. */
+size_t utf8_incomplete_tail(const std::string &s) {
+    int i = (int) s.size() - 1;
+    while (i >= 0 && ((unsigned char) s[i] & 0xC0) == 0x80) --i;
+    if (i < 0) return 0;
+    const unsigned char c = (unsigned char) s[i];
+    int need = 0;
+    if ((c & 0xE0) == 0xC0) need = 1;
+    else if ((c & 0xF0) == 0xE0) need = 2;
+    else if ((c & 0xF8) == 0xF0) need = 3;
+    if (need == 0) return 0;
+    const int have = (int) s.size() - 1 - i;
+    return have < need ? (size_t) have + 1 : 0;
+}
+
+/** Чанк токенов [from, from+count) на последовательные позиции, logits — на последнем. */
+void batch_add_chunk(llama_batch_ext *batch, const std::vector<llama_token> &tokens,
+                     int from, int count) {
+    llama_batch_ext_clear(batch);
+    std::vector<llama_pos> positions(count);
+    for (int j = 0; j < count; ++j) {
+        positions[j] = (llama_pos) (from + j);
+        const int idx = llama_batch_ext_add_token(batch, 0, tokens[from + j]);
+        llama_batch_ext_set_pos(batch, idx, &positions[j]);
+    }
+    llama_batch_ext_set_output_logits(batch, count - 1, true);
+}
+
+/** Один токен на позиции pos с логитами (инкрементальная генерация). */
+void batch_add_one(llama_batch_ext *batch, llama_token tok, llama_pos pos) {
+    llama_batch_ext_clear(batch);
+    const int idx = llama_batch_ext_add_token(batch, 0, tok);
+    llama_batch_ext_set_pos(batch, idx, &pos);
+    llama_batch_ext_set_output_logits(batch, idx, true);
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_example_myapp_data_llm_GemmaEngine_nativeInit(
+        JNIEnv *env, jobject, jstring jmodel_path, jint context_size, jint n_threads,
+        jfloat temperature, jfloat top_p) {
+
+    const std::string model_path = to_string(env, jmodel_path);
+    if (model_path.empty()) {
+        LOGE("nativeInit: пустой путь к модели");
+        return 0;
+    }
+
+    // Логи llama.cpp — только ошибки, в logcat.
+    llama_log_set([](enum ggml_log_level level, const char *text, void *) {
+        if (level >= GGML_LOG_LEVEL_ERROR) {
+            __android_log_print(ANDROID_LOG_ERROR, TAG, "%s", text);
+        }
+    }, nullptr);
+
+    llama_backend_init();
+
+    Engine *e = new Engine();
+    e->n_threads = n_threads > 0 ? (int) n_threads : 4;
+    e->temperature = temperature > 0.0f ? (float) temperature : 0.75f;
+    e->top_p = (top_p > 0.0f && top_p <= 1.0f) ? (float) top_p : 0.9f;
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0; // только CPU
+    e->model = llama_model_load_from_file(model_path.c_str(), mparams);
+    if (e->model == nullptr) {
+        LOGE("nativeInit: не удалось загрузить модель: %s", model_path.c_str());
+        delete e;
+        llama_backend_free();
+        return 0;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = (uint32_t) std::max(512, (int) context_size);
+    cparams.n_batch = (uint32_t) kPrefillChunk;
+    cparams.n_threads = (int32_t) e->n_threads;
+    cparams.n_threads_batch = (int32_t) e->n_threads;
+    e->ctx = llama_init_from_model(e->model, cparams);
+    if (e->ctx == nullptr) {
+        LOGE("nativeInit: не удалось создать контекст");
+        llama_model_free(e->model);
+        delete e;
+        llama_backend_free();
+        return 0;
+    }
+
+    // top_k -> top_p -> temp -> dist
+    e->sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(e->sampler, llama_sampler_init_top_k(40));
+    llama_sampler_chain_add(e->sampler, llama_sampler_init_top_p(e->top_p, 1));
+    llama_sampler_chain_add(e->sampler, llama_sampler_init_temp(e->temperature));
+    llama_sampler_chain_add(e->sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+    e->batch = llama_batch_ext_init(e->ctx);
+
+    LOGI("nativeInit ok: ctx=%u threads=%d temp=%.2f top_p=%.2f",
+         (unsigned) cparams.n_ctx, e->n_threads, e->temperature, e->top_p);
+    return (jlong) (intptr_t) e;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
+        JNIEnv *env, jobject engine, jlong handle, jstring jprompt, jint max_tokens,
+        jstring jstop) {
+
+    Engine *e = engine_of(handle);
+    if (e == nullptr || e->model == nullptr || e->ctx == nullptr || e->batch == nullptr) {
+        emit_error(env, engine, handle, "Движок не инициализирован");
+        return -1;
+    }
+
+    const std::string prompt = to_string(env, jprompt);
+    const std::string stop = to_string(env, jstop);
+    e->cancel = false;
+
+    const llama_vocab *vocab = llama_model_get_vocab(e->model);
+    const int n_ctx = (int) llama_n_ctx(e->ctx);
+    const bool is_first = llama_memory_seq_pos_max(llama_get_memory(e->ctx), 0) == -1;
+
+    int n_prompt = -llama_tokenize(vocab, prompt.c_str(), (int32_t) prompt.size(),
+                                   nullptr, 0, is_first, true);
+    if (n_prompt <= 0) {
+        emit_error(env, engine, handle, "Пустой промпт");
+        return -1;
+    }
+    if (n_prompt + 16 >= n_ctx) {
+        emit_error(env, engine, handle,
+                   "Промпт (" + std::to_string(n_prompt) + " ток.) не помещается в контекст " +
+                   std::to_string(n_ctx));
+        return -1;
+    }
+
+    std::vector<llama_token> prompt_tokens(n_prompt);
+    if (llama_tokenize(vocab, prompt.c_str(), (int32_t) prompt.size(),
+                       prompt_tokens.data(), n_prompt, is_first, true) < 0) {
+        emit_error(env, engine, handle, "Не удалось токенизировать промпт");
+        return -1;
+    }
+
+    // Префилл чанками, logits только на последнем токене промпта.
+    for (int from = 0; from < n_prompt; from += kPrefillChunk) {
+        if (e->cancel) break;
+        const int count = std::min(kPrefillChunk, n_prompt - from);
+        batch_add_chunk(e->batch, prompt_tokens, from, count);
+        const int rc = llama_process(e->ctx, LLAMA_PROCESS_TYPE_DECODE, e->batch);
+        if (rc != 0) {
+            emit_error(env, engine, handle,
+                       "Ошибка обработки промпта (код " + std::to_string(rc) + ")");
+            return rc;
+        }
+    }
+    if (e->cancel) {
+        emit_done(env, engine, handle);
+        return 0;
+    }
+
+    // Генерация: токен за токеном, стримим в Java; придерживаем обрезанные UTF-8
+    // последовательности и возможное начало stop-строки.
+    std::string pending;
+    std::vector<char> piece_buf(kPieceBuf);
+
+    auto flush = [&](bool final_flush) {
+        size_t safe = pending.size();
+        if (!final_flush) {
+            const size_t hold = utf8_incomplete_tail(pending);
+            safe -= std::min(hold, safe);
+            if (!stop.empty()) {
+                const size_t keep = std::min(stop.size() - 1, safe);
+                safe -= keep;
+            }
+        }
+        if (safe > 0) {
+            emit_token(env, engine, handle, pending.substr(0, safe));
+            pending.erase(0, safe);
+        }
+    };
+
+    const int limit = max_tokens > 0 ? (int) max_tokens : 256;
+    for (int n = 0; n < limit; ++n) {
+        if (e->cancel) break;
+
+        const llama_token id = llama_sampler_sample(e->sampler, e->ctx, -1);
+        if (llama_vocab_is_eog(vocab, id)) break;
+
+        const int len = llama_token_to_piece(vocab, id, piece_buf.data(), kPieceBuf, 0, true);
+        if (len < 0) {
+            emit_error(env, engine, handle, "Не удалось декодировать токен");
+            return -1;
+        }
+        pending.append(piece_buf.data(), (size_t) len);
+
+        if (!stop.empty()) {
+            const size_t at = pending.find(stop);
+            if (at != std::string::npos) {
+                size_t safe = at;
+                const size_t hold = utf8_incomplete_tail(pending.substr(0, at));
+                safe -= std::min(hold, safe);
+                if (safe > 0) emit_token(env, engine, handle, pending.substr(0, safe));
+                pending.clear();
+                emit_done(env, engine, handle);
+                return 0;
+            }
+        }
+
+        const int n_used = (int) llama_memory_seq_pos_max(llama_get_memory(e->ctx), 0) + 1;
+        if (n_used >= n_ctx) {
+            flush(true);
+            emit_done(env, engine, handle);
+            return 0;
+        }
+
+        flush(false);
+        batch_add_one(e->batch, id, (llama_pos) n_used);
+        const int rc = llama_process(e->ctx, LLAMA_PROCESS_TYPE_DECODE, e->batch);
+        if (rc != 0) {
+            emit_error(env, engine, handle,
+                       "Ошибка генерации (код " + std::to_string(rc) + ")");
+            return rc;
+        }
+    }
+
+    flush(true);
+    emit_done(env, engine, handle);
+    return 0;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_myapp_data_llm_GemmaEngine_nativeCancel(JNIEnv *, jobject, jlong handle) {
+    if (Engine *e = engine_of(handle)) {
+        e->cancel = true;
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_myapp_data_llm_GemmaEngine_nativeFree(JNIEnv *, jobject, jlong handle) {
+    Engine *e = engine_of(handle);
+    if (e == nullptr) return;
+    if (e->batch) {
+        llama_batch_ext_free(e->batch);
+        e->batch = nullptr;
+    }
+    if (e->sampler) {
+        llama_sampler_free(e->sampler);
+        e->sampler = nullptr;
+    }
+    if (e->ctx) {
+        llama_free(e->ctx);
+        e->ctx = nullptr;
+    }
+    if (e->model) {
+        llama_model_free(e->model);
+        e->model = nullptr;
+    }
+    delete e;
+}
