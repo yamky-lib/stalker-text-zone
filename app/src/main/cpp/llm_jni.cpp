@@ -102,9 +102,12 @@ std::string to_string(JNIEnv *env, jstring s) {
  * и сбой каскадом ломает соседние символы (симптом: «битая каша» в стриме).
  * Поэтому текст токенов переводим в UTF-16 сами и создаём строку
  * через env->NewString. Некорректные байты -> U+FFFD.
+ *
+ * Вектор, а не basic_string<jchar>: нестандартная специализация
+ * char_traits<unsigned short> удалена в LLVM 19 (предупреждение NDK r27).
  */
-std::basic_string<jchar> utf8_to_utf16(const std::string &s) {
-    std::basic_string<jchar> out;
+std::vector<jchar> utf8_to_utf16(const std::string &s) {
+    std::vector<jchar> out;
     out.reserve(s.size());
     size_t i = 0;
     const size_t n = s.size();
@@ -140,7 +143,7 @@ std::basic_string<jchar> utf8_to_utf16(const std::string &s) {
 
 void emit_token(JNIEnv *env, jobject engine, jlong handle, const std::string &piece) {
     if (piece.empty()) return;
-    const std::basic_string<jchar> utf16 = utf8_to_utf16(piece);
+    const std::vector<jchar> utf16 = utf8_to_utf16(piece);
     if (utf16.empty()) return;
     jstring jpiece = env->NewString(utf16.data(), (jsize) utf16.size());
     if (jpiece == nullptr) return;
@@ -154,7 +157,7 @@ void emit_done(JNIEnv *env, jobject engine, jlong handle) {
 
 void emit_error(JNIEnv *env, jobject engine, jlong handle, const std::string &msg) {
     LOGE("%s", msg.c_str());
-    const std::basic_string<jchar> utf16 = utf8_to_utf16(msg);
+    const std::vector<jchar> utf16 = utf8_to_utf16(msg);
     jstring jmsg = env->NewString(utf16.data(), (jsize) utf16.size());
     if (jmsg != nullptr) {
         call_void(env, engine, "onError", "(JLjava/lang/String;)V", handle, jmsg);
@@ -183,8 +186,10 @@ size_t utf8_incomplete_tail(const std::string &s) {
 
 /** Чанк токенов [from, from+count) на последовательные позиции, logits — на последнем. */
 #ifdef JNI_API_MASTER
-// Свежий master: llama_batch + llama_decode. seq_id[] — массив УКАЗАТЕЛЕЙ на
-// значения; держим один файловый статик со значением 0 для всех токенов.
+// Свежий master: llama_batch_init/llama_decode помечены DEPRECATED с подсказкой
+// «use llama_batch_ext_init / llama_process» — тот же API, что и у тега b13435.
+// Здесь llama_batch (стековая структура) собирается руками; llama_process — ниже.
+// seq_id[] — массив УКАЗАТЕЛЕЙ на значения; держим файловый статик со значением 0.
 static llama_seq_id g_seq0 = 0;
 
 static llama_batch make_chunk(const std::vector<llama_token> &tokens, int from, int count,
@@ -479,7 +484,7 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
         {
             std::vector<llama_pos> positions;
             llama_batch batch = make_chunk(prompt_tokens, from, count, positions);
-            const int rc = llama_decode(e->ctx, batch);
+            const int rc = llama_process(e->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
             llama_batch_free(batch);
             if (rc != 0) {
                 e->cached_prompt.clear();
@@ -582,7 +587,7 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
 #ifdef JNI_API_MASTER
         {
             llama_batch batch = make_one(id, (llama_pos) n_used);
-            const int rc = llama_decode(e->ctx, batch);
+            const int rc = llama_process(e->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
             llama_batch_free(batch);
             if (rc != 0) {
                 emit_error(env, engine, handle,
