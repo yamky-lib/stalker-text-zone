@@ -407,7 +407,14 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
         jstring jstop) {
 
     Engine *e = engine_of(handle);
+    // batch: в ветке b13435 создаётся в nativeInit; в master-ветке батчи
+    // собираются на каждый вызов (llama_batch_init/free), поле там всегда null —
+    // его не проверяем, иначе генерация вечно падает «Движок не инициализирован».
+#ifndef JNI_API_MASTER
     if (e == nullptr || e->model == nullptr || e->ctx == nullptr || e->batch == nullptr) {
+#else
+    if (e == nullptr || e->model == nullptr || e->ctx == nullptr) {
+#endif
         emit_error(env, engine, handle, "Движок не инициализирован");
         return -1;
     }
