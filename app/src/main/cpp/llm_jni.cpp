@@ -186,37 +186,52 @@ size_t utf8_incomplete_tail(const std::string &s) {
 
 /** Чанк токенов [from, from+count) на последовательные позиции, logits — на последнем. */
 #ifdef JNI_API_MASTER
-// Свежий master: llama_batch_init/llama_decode помечены DEPRECATED с подсказкой
-// «use llama_batch_ext_init / llama_process» — тот же API, что и у тега b13435.
-// Здесь llama_batch (стековая структура) собирается руками; llama_process — ниже.
-// seq_id[] — массив УКАЗАТЕЛЕЙ на значения; держим файловый статик со значением 0.
+// Свежий master: deprecated llama_batch_init/free ломаются на Android memory-
+// tagging (SIGABRT в llama_batch_free). Собираем llama_batch ВРУЧНУЮ в своих
+// буферах — структура plain C, free не нужен. seq_id[] — массив УКАЗАТЕЛЕЙ.
 static llama_seq_id g_seq0 = 0;
 
-static llama_batch make_chunk(const std::vector<llama_token> &tokens, int from, int count,
-                              std::vector<llama_pos> &positions) {
-    positions.resize(count);
-    llama_batch batch = llama_batch_init(count, 0, 1);
-    batch.n_tokens = count;
+struct BatchBuf {
+    std::vector<llama_token> tok;
+    std::vector<llama_pos> pos;
+    std::vector<llama_seq_id *> seq;
+    std::vector<int8_t> logits;
+    llama_batch batch{};
+};
+
+static llama_batch fill_batch(BatchBuf &b, const std::vector<llama_token> &tokens,
+                              int from, int count, bool logits_last) {
+    b.tok.resize(count);
+    b.pos.resize(count);
+    b.seq.resize(count, &g_seq0);
+    b.logits.resize(count);
     for (int j = 0; j < count; ++j) {
-        positions[j] = (llama_pos) (from + j);
-        batch.token[j] = tokens[from + j];
-        batch.pos[j] = positions[j];
-        batch.n_seq_id[j] = 1;
-        batch.seq_id[j] = &g_seq0;
-        batch.logits[j] = (j == count - 1) ? 1 : 0;
+        b.tok[j] = tokens[from + j];
+        b.pos[j] = (llama_pos) (from + j);
+        b.logits[j] = (logits_last && j == count - 1) ? 1 : 0;
     }
-    return batch;
+    llama_batch out{};
+    out.n_tokens = count;
+    out.token = b.tok.data();
+    out.pos = b.pos.data();
+    out.n_seq_id = b.seq.size() ? const_cast<llama_seq_id **>(b.seq.data()) : nullptr;
+    out.seq_id = const_cast<llama_seq_id **>(b.seq.data());
+    out.logits = b.logits.data();
+    return out;
 }
 
-static llama_batch make_one(llama_token tok, llama_pos pos) {
-    llama_batch batch = llama_batch_init(1, 0, 1);
-    batch.n_tokens = 1;
-    batch.token[0] = tok;
-    batch.pos[0] = pos;
-    batch.n_seq_id[0] = 1;
-    batch.seq_id[0] = &g_seq0;
-    batch.logits[0] = 1;
-    return batch;
+static llama_batch fill_one(BatchBuf &b, llama_token tok, llama_pos pos) {
+    b.tok.assign(1, tok);
+    b.pos.assign(1, pos);
+    b.seq.assign(1, &g_seq0);
+    b.logits.assign(1, 1);
+    llama_batch out{};
+    out.n_tokens = 1;
+    out.token = b.tok.data();
+    out.pos = b.pos.data();
+    out.seq_id = b.seq.data();
+    out.logits = b.logits.data();
+    return out;
 }
 #else
 /** Чанк токенов [from, from+count) на последовательные позиции, logits — на последнем. */
@@ -489,13 +504,9 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
         const int count = std::min(kPrefillChunk, n_prompt - from);
 #ifdef JNI_API_MASTER
         {
-            std::vector<llama_pos> positions;
-            llama_batch batch = make_chunk(prompt_tokens, from, count, positions);
-            // llama_decode помечен deprecated (master предлагает llama_process с
-            // llama_batch_ext*), но РАБОТАЕТ и стабилен; переход на ext-API — после
-            // верификации его сигнатур (см. nativeGenerate ниже).
+            static BatchBuf buf;  // per-call буфер, вызовы сериализованы мьютексом
+            llama_batch batch = fill_batch(buf, prompt_tokens, from, count, true);
             const int rc = llama_decode(e->ctx, batch);
-            llama_batch_free(batch);
             if (rc != 0) {
                 e->cached_prompt.clear();
                 emit_error(env, engine, handle,
@@ -596,12 +607,9 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
         flush(false);
 #ifdef JNI_API_MASTER
         {
-            llama_batch batch = make_one(id, (llama_pos) n_used);
-            // Deprecated, но рабочий путь (см. комментарий в префилле выше):
-            // llama_process требует llama_batch_ext*, чьи сигнатуры ещё не
-            // верифицированы — остаёмся на llama_decode.
+            static BatchBuf one;  // per-call буфер, вызовы сериализованы мьютексом
+            llama_batch batch = fill_one(one, id, (llama_pos) n_used);
             const int rc = llama_decode(e->ctx, batch);
-            llama_batch_free(batch);
             if (rc != 0) {
                 emit_error(env, engine, handle,
                            "Ошибка генерации (код " + std::to_string(rc) + ")");
