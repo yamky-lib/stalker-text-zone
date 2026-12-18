@@ -30,7 +30,7 @@
 #include "llama.h"
 
 #define TAG "gemma_jni"
-#define JNI_BUILD_VERSION 3   // 3 = UTF-16-конвертация токенов (фикс «битого текста»)
+#define JNI_BUILD_VERSION 3   // 3 = UTF-16-конвертация + не резать UTF-8 на границе куска
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
@@ -339,6 +339,10 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
                 const size_t keep = std::min(stop.size() - 1, safe);
                 safe -= keep;
             }
+            // Не рвать многосимвольную последовательность на границе куска:
+            // если pending[safe] — байт продолжения, граница режет символ
+            // пополам (симптом: пары U+FFFD и потерянные буквы в стриме).
+            while (safe > 0 && ((unsigned char) pending[safe] & 0xC0) == 0x80) --safe;
         }
         if (safe > 0) {
             emit_token(env, engine, handle, pending.substr(0, safe));
