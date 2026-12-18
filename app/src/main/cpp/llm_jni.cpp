@@ -30,7 +30,7 @@
 #include "llama.h"
 
 #define TAG "gemma_jni"
-#define JNI_BUILD_VERSION 3   // 3 = UTF-16-конвертация + не резать UTF-8 на границе куска
+#define JNI_BUILD_VERSION 4   // 4 = кэш промпта (переиспользование KV-кэша, быстрый первый токен)
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
@@ -48,6 +48,9 @@ struct Engine {
     int n_threads = 4;
     float temperature = 0.75f;
     float top_p = 0.9f;
+    // v4: токены промпта, чей KV-кэш УЖЕ лежит в контексте (позиции [0, size)).
+    // Позволяет следующему ходу пересчитывать только изменившийся хвост.
+    std::vector<llama_token> cached_prompt;
 };
 
 JavaVM *g_vm = nullptr;
@@ -286,10 +289,9 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
 
     const llama_vocab *vocab = llama_model_get_vocab(e->model);
     const int n_ctx = (int) llama_n_ctx(e->ctx);
-    const bool is_first = llama_memory_seq_pos_max(llama_get_memory(e->ctx), 0) == -1;
 
     int n_prompt = -llama_tokenize(vocab, prompt.c_str(), (int32_t) prompt.size(),
-                                   nullptr, 0, is_first, true);
+                                   nullptr, 0, false, true);
     if (n_prompt <= 0) {
         emit_error(env, engine, handle, "Пустой промпт");
         return -1;
@@ -303,27 +305,65 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
 
     std::vector<llama_token> prompt_tokens(n_prompt);
     if (llama_tokenize(vocab, prompt.c_str(), (int32_t) prompt.size(),
-                       prompt_tokens.data(), n_prompt, is_first, true) < 0) {
+                       prompt_tokens.data(), n_prompt, false, true) < 0) {
         emit_error(env, engine, handle, "Не удалось токенизировать промпт");
         return -1;
     }
 
-    // Префилл чанками, logits только на последнем токене промпта.
-    for (int from = 0; from < n_prompt; from += kPrefillChunk) {
+    // v4: ПОВТОРНОЕ ИСПОЛЬЗОВАНИЕ КЭША ПРОМПТА.
+    // Новый промпт сравниваем с [e->cached_prompt]: общую голову пересчитывать не нужно —
+    // её KV-кэш уже в контексте. Ход игрока меняет только ХВОСТ промпта (состояние,
+    // последние ходы), системные правила остаются теми же — работает ускорение в разы.
+    size_t reuse = 0;
+    const size_t common = std::min(e->cached_prompt.size(), prompt_tokens.size());
+    while (reuse < common && e->cached_prompt[reuse] == prompt_tokens[reuse]) ++reuse;
+    if (reuse == prompt_tokens.size() && e->cached_prompt.size() > prompt_tokens.size()) {
+        reuse = prompt_tokens.size();  // новый промпт — префикс старого
+    }
+    if (reuse > 0 && reuse >= e->cached_prompt.size()) {
+        // Новый промпт длиннее и полностью продолжает старый.
+        reuse = e->cached_prompt.size();
+    }
+    if (reuse == prompt_tokens.size() && e->cached_prompt.size() == prompt_tokens.size()) {
+        // Идентичный промпт (перегенерация): срезаем хвост, чтобы модель
+        // предсказала ответ заново, а не продолжала старый.
+        reuse = prompt_tokens.size() > 8 ? prompt_tokens.size() - 8 : 0;
+    }
+    if (reuse == 0) {
+        // Общего префикса нет — чистим контекст целиком.
+        llama_memory_t mem = llama_get_memory(e->ctx);
+        llama_memory_seq_rm(mem, 0, -1, -1);
+    } else if (reuse < e->cached_prompt.size()) {
+        // Отрезаем от контекста позиции >= reuse (они принадлежат другому промпту
+        // или прошлому ответу).
+        llama_memory_t mem = llama_get_memory(e->ctx);
+        llama_memory_seq_rm(mem, 0, (llama_pos) reuse, -1);
+    }
+    const int n_past_start = (int) reuse;
+
+    // Догружаем в контекст только новую часть промпта, чанками.
+    // logits — на последнем токене промпта.
+    for (int from = n_past_start; from < n_prompt; from += kPrefillChunk) {
         if (e->cancel) break;
         const int count = std::min(kPrefillChunk, n_prompt - from);
         batch_add_chunk(e->batch, prompt_tokens, from, count);
         const int rc = llama_process(e->ctx, LLAMA_PROCESS_TYPE_DECODE, e->batch);
         if (rc != 0) {
+            e->cached_prompt.clear();  // кэш более недостоверен
             emit_error(env, engine, handle,
                        "Ошибка обработки промпта (код " + std::to_string(rc) + ")");
             return rc;
         }
     }
     if (e->cancel) {
+        // Кэш промпта остаётся достоверным (догрузили префикс), ответ не начинали.
+        e->cached_prompt = prompt_tokens;
         emit_done(env, engine, handle);
         return 0;
     }
+    // Весь промпт обработан — запоминаем его как новый кэш-префикс.
+    e->cached_prompt = prompt_tokens;
+    LOGI("prompt cache: reuse=%d/%d ток. (пересчитали %d)", (int) reuse, n_prompt, n_prompt - (int) reuse);
 
     // Генерация: токен за токеном, стримим в Java; придерживаем обрезанные UTF-8
     // последовательности и возможное начало stop-строки.
