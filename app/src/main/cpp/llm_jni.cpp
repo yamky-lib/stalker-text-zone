@@ -1,6 +1,13 @@
 /**
  * Мост llama.cpp <-> Java для Qwen 2.5 (GGUF) на arm64-v8a.
  *
+ * v9: GBNF-ГРАММАТИКА ОТВЕТА (stalker_response.gbnf). Java передаёт текст
+ * грамматики в nativeGenerate ПЯТЫМ параметром (jstring jGrammarStr);
+ * пустая строка/null — грамматика не применяется. Сэмплер грамматики
+ * (llama_sampler_init_grammar) стоит ПЕРВЫМ в цепочке — до top_k/penalties/
+ * top_p/temp/dist — и отсекает токены, нарушающие формат ответа.
+ * EOG разрешён грамматикой автоматически, когда корень root закрыт.
+ *
  * ДВА варианта API (выбор флагом сборки JNI_API_MASTER, см. CMakeLists.txt):
  *  - по умолчанию: тег b13435 — llama_batch_ext_* + llama_process(ctx, TYPE_DECODE, batch);
  *  - JNI_API_MASTER=1: свежий master — llama_batch (стековый буфер) + llama_decode().
@@ -33,7 +40,7 @@
 #include "llama.h"
 
 #define TAG "gemma_jni"
-#define JNI_BUILD_VERSION 8   // 8 = dual-API (b13435/master), KleidiAI, совместимость master (flash_attn_type)
+#define JNI_BUILD_VERSION 9   // 9 = dual-API + GBNF-грамматика в nativeGenerate (5-й параметр)
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
@@ -53,6 +60,9 @@ struct Engine {
     float temperature = 0.75f;
     float top_p = 0.9f;
     float repeat_penalty = 1.0f;  // v6: штраф за повторы, ставится из Java до генерации
+    // v9: true, когда текущая цепочка сэмплеров построена С grammar-сэмплером.
+    // Генерации без грамматики (служебные) сбрасывают её на buildSamplerChain.
+    bool has_grammar_chain = false;
     // v4: токены промпта, чей KV-кэш УЖЕ лежит в контексте (позиции [0, size)).
     // Позволяет следующему ходу пересчитывать только изменившийся хвост.
     std::vector<llama_token> cached_prompt;
@@ -424,7 +434,7 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeSetTemperatureTopP(
 extern "C" JNIEXPORT jint JNICALL
 Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
         JNIEnv *env, jobject engine, jlong handle, jstring jprompt, jint max_tokens,
-        jstring jstop) {
+        jstring jstop, jstring jGrammarStr) {
 
     Engine *e = engine_of(handle);
     // batch: в ветке b13435 создаётся в nativeInit; в master-ветке батчи
@@ -441,6 +451,8 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
 
     const std::string prompt = to_string(env, jprompt);
     const std::string stop = to_string(env, jstop);
+    // v9: грамматика формата ответа; null/пустая строка = обычная выборка.
+    const std::string grammar = jGrammarStr ? to_string(env, jGrammarStr) : std::string();
     e->cancel = false;
 
     // КРИТИЧНО: без этого g_engine_class == nullptr и ВСЕ колбэки (onToken/onDone/
@@ -500,6 +512,44 @@ Java_com_example_myapp_data_llm_GemmaEngine_nativeGenerate(
         llama_memory_seq_rm(mem, 0, (llama_pos) reuse, -1);
     }
     const int n_past_start = (int) reuse;
+
+    // v9: ГРАММАТИКА ОТВЕТА. Собираем цепочку заново с grammar-сэмплером ПЕРВЫМ
+    // (до top_k/penalties/top_p/temp/dist): он отсекает токены, нарушающие формат,
+    // до применения сэмплирования. EOG разрешён, когда правило root закрыто.
+    // Грамматика — на один вызов генерации: пересобираем цепочку каждый ход,
+    // если строка изменилась (кэш llama_grammar внутри пересоздаётся).
+    if (!grammar.empty()) {
+        const llama_vocab *gvocab = llama_model_get_vocab(e->model);
+        llama_sampler *g = llama_sampler_init_grammar(gvocab, grammar.c_str(), "root");
+        if (g != nullptr) {
+            if (e->sampler) {
+                llama_sampler_free(e->sampler);
+            }
+            llama_sampler *chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            llama_sampler_chain_add(chain, g);  // грамматика ПЕРВОЙ
+            llama_sampler_chain_add(chain, llama_sampler_init_penalties(
+                    (int32_t) llama_vocab_n_tokens(gvocab),
+                    /* penalty_last_n = */ 64,
+                    /* penalty_repeat = */ e->repeat_penalty,
+                    /* penalty_freq = */ 0.0f,
+                    /* penalty_present = */ 0.0f));
+            llama_sampler_chain_add(chain, llama_sampler_init_top_k(25));
+            llama_sampler_chain_add(chain, llama_sampler_init_top_p(e->top_p, 1));
+            llama_sampler_chain_add(chain, llama_sampler_init_temp(e->temperature));
+            llama_sampler_chain_add(chain, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+            e->sampler = chain;
+            e->has_grammar_chain = true;
+            LOGI("grammar applied (%zu bytes)", grammar.size());
+        } else {
+            LOGE("grammar parse failed — работаем без грамматики");
+        }
+    } else if (e->has_grammar_chain) {
+        // Прошлый ход шёл с грамматикой, этот без (служебная генерация) —
+        // возвращаем обычную цепочку без grammar-сэмплера.
+        e->sampler = buildSamplerChain(e);
+        e->has_grammar_chain = false;
+        LOGI("grammar cleared");
+    }
 
     // Догружаем в контекст только новую часть промпта, чанками.
     // logits — на последнем токене промпта.
